@@ -59,6 +59,10 @@ export interface NitroCloudUploader
    * @param uploadUrls - Presigned URLs for each chunk
    * @param maxParallel - Number of chunks to upload simultaneously (default: 3)
    * @param showNotification - Show progress notification (default: true)
+   * @param contentType - Value sent as the `Content-Type` header on every PUT
+   *   (default: `application/octet-stream`). If your backend signs `ContentType`
+   *   into the presigned URL (AWS SDK `PutObjectCommand({ ContentType })` does),
+   *   this MUST match it exactly or S3/R2 answers 403 SignatureDoesNotMatch.
    * @returns Promise that resolves when upload completes
    *
    * Note: Chunk size is calculated automatically: ceil(fileSize / uploadUrls.length)
@@ -68,7 +72,8 @@ export interface NitroCloudUploader
     filePath: string,
     uploadUrls: string[],
     maxParallel?: number,
-    showNotification?: boolean
+    showNotification?: boolean,
+    contentType?: string
   ): Promise<UploadResult>;
 
   /**

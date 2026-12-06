@@ -8,6 +8,13 @@ import Foundation
 ///
 /// Single-URL uploads PUT the source file directly. Multipart uploads copy each part into a
 /// temporary file, because background sessions can only upload from files.
+///
+/// Background behaviour: the bytes move out of process (nsurlsessiond), but scheduling the
+/// next part and the retry backoff run here. `backgroundActivity` holds a UIApplication
+/// assertion for exactly those windows so the app is not suspended before the next task has
+/// been handed to the daemon. Connectivity errors (`NSURLErrorNotConnectedToInternet` & co.)
+/// do not consume retry attempts: the daemon already waits for connectivity, and the device
+/// cycling radios while locked must not fail an upload.
 final class UploadSession: NSObject {
 
   enum State: String {
@@ -15,13 +22,28 @@ final class UploadSession: NSObject {
   }
 
   static let maxAttemptsPerPart = 3
+  static let maxConnectivityRetriesPerPart = 20
   static let progressEmitInterval: TimeInterval = 0.05
+
+  /// Failures that mean "no network right now", not "the server rejected the part".
+  static let connectivityErrorCodes: Set<Int> = [
+    NSURLErrorNotConnectedToInternet,
+    NSURLErrorNetworkConnectionLost,
+    NSURLErrorCannotConnectToHost,
+    NSURLErrorCannotFindHost,
+    NSURLErrorDNSLookupFailed,
+    NSURLErrorInternationalRoamingOff,
+    NSURLErrorCallIsActive,
+    NSURLErrorDataNotAllowed,
+    NSURLErrorBackgroundSessionWasDisconnected,
+  ]
 
   let uploadId: String
   let totalBytes: Int64
   let parts: [UploadPart]
   let maxParallel: Int
   let contentType: String
+  let sessionIdentifier: String
   let queue = DispatchQueue(label: "NitroCloudUploader.UploadSession")
 
   weak var delegate: UploadSessionDelegate?
@@ -39,6 +61,9 @@ final class UploadSession: NSObject {
   private var partIndexByTaskId: [Int: Int] = [:]            // taskIdentifier -> part index
   private var completedParts: Set<Int> = []
   private var attempts: [Int: Int] = [:]                     // part index -> attempts so far
+  private var connectivityRetries: [Int: Int] = [:]          // part index -> connectivity retries so far
+  private var pendingRetries = 0                             // retry timers not yet fired
+  private let backgroundActivity: BackgroundActivity
   private var etags: [String]
   private var completedBytes: Int64 = 0
   private var inFlightBytes: [Int: Int64] = [:]              // part index -> bytes sent this attempt
@@ -61,15 +86,18 @@ final class UploadSession: NSObject {
     self.contentType = contentType
     self.delegate = delegate
     self.etags = Array(repeating: "", count: parts.count)
+    self.sessionIdentifier = NitroCloudUploaderBackgroundEvents.identifierPrefix + uploadId
+    self.backgroundActivity = BackgroundActivity(name: "NitroCloudUploader.\(uploadId)")
     self.partsDirectory = FileManager.default.temporaryDirectory
       .appendingPathComponent("NitroCloudUploader", isDirectory: true)
       .appendingPathComponent(uploadId, isDirectory: true)
     super.init()
 
-    let config = URLSessionConfiguration.background(withIdentifier: "NitroCloudUploader.\(uploadId)")
+    let config = URLSessionConfiguration.background(withIdentifier: sessionIdentifier)
     config.isDiscretionary = false
     config.sessionSendsLaunchEvents = true
     self.urlSession = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+    NitroCloudUploaderBackgroundEvents.register(identifier: sessionIdentifier)
   }
 
   // MARK: - Control
@@ -79,7 +107,10 @@ final class UploadSession: NSObject {
       queue.async {
         self.continuation = continuation
         self.state = .uploading
+        self.backgroundActivity.begin()
+        UploadSession.prepareDaemonCacheDirectory()
         self.startPendingParts()
+        self.releaseBackgroundActivityIfIdle()
       }
     }
   }
@@ -97,8 +128,10 @@ final class UploadSession: NSObject {
     queue.async {
       guard self.state == .paused else { return }
       self.state = .uploading
+      self.backgroundActivity.begin()
       self.activeTasks.values.forEach { $0.resume() }
       self.startPendingParts()
+      self.releaseBackgroundActivityIfIdle()
     }
   }
 
@@ -120,14 +153,23 @@ final class UploadSession: NSObject {
 
   func handleCompletion(task: URLSessionTask, error: Error?) {
     guard let index = partIndexByTaskId.removeValue(forKey: task.taskIdentifier) else { return }
+    // The app may have been woken from suspension just for this callback. Keep it alive until
+    // the follow-up work (next part / retry timer) has been handed back to the daemon.
+    backgroundActivity.begin()
+    defer { releaseBackgroundActivityIfIdle() }
+
     activeTasks.removeValue(forKey: index)
     inFlightBytes[index] = nil
     removeBodyFile(for: parts[index])
 
     guard state == .uploading || state == .paused else { return }
 
-    if let error = error {
-      handlePartFailure(index: index, error: error, retryable: true)
+    if let error = error, !isLockedDeviceCleanupError(error, response: task.response) {
+      if isConnectivityError(error) {
+        handleConnectivityLoss(index: index, error: error)
+      } else {
+        handlePartFailure(index: index, error: error, retryable: true)
+      }
       return
     }
     guard let response = task.response as? HTTPURLResponse else {
@@ -206,14 +248,71 @@ final class UploadSession: NSObject {
     if retryable && attempt < UploadSession.maxAttemptsPerPart {
       let delay = pow(2.0, Double(attempt - 1)) // 1s, 2s
       print("⚠️ Part \(parts[index].partNumber) attempt \(attempt) failed (\(error.localizedDescription)); retrying in \(delay)s")
-      queue.asyncAfter(deadline: .now() + delay) { [weak self] in
-        self?.startPendingParts()
-      }
+      scheduleRetry(after: delay)
       return
     }
 
     delegate?.uploadSession(self, didFailPart: index, error: error)
     finish(.failed, result: .failure(UploadError.partFailed(part: parts[index].partNumber, attempts: attempt, underlying: error)))
+  }
+
+  /// The network went away mid-part. Not the server's fault, so no attempt is consumed; the
+  /// part is simply re-queued. The background session itself waits for connectivity before
+  /// the new task goes out, so the delay only spaces out radio flapping.
+  private func handleConnectivityLoss(index: Int, error: Error) {
+    let retries = (connectivityRetries[index] ?? 0) + 1
+    connectivityRetries[index] = retries
+    recomputeBytesUploaded()
+
+    guard retries <= UploadSession.maxConnectivityRetriesPerPart else {
+      delegate?.uploadSession(self, didFailPart: index, error: error)
+      finish(.failed, result: .failure(UploadError.partFailed(part: parts[index].partNumber, attempts: attempts[index] ?? 0, underlying: error)))
+      return
+    }
+
+    let delay = min(30.0, pow(2.0, Double(min(retries, 5)))) // 2, 4, 8, 16, 30, 30…
+    print("📡 Part \(parts[index].partNumber) interrupted by network loss (\(error.localizedDescription)); re-queueing in \(delay)s")
+    scheduleRetry(after: delay)
+  }
+
+  /// `NSPOSIXErrorDomain Code=1 "Operation not permitted"` delivered together with a 2xx
+  /// response. The PUT succeeded; what failed is nsurlsessiond cleaning up its own response
+  /// temp file under `Library/Caches/com.apple.nsurlsessiond` because the device is locked
+  /// and that file carries a data-protection class it can no longer open. Apple DTS says to
+  /// treat the task as successful when the HTTP response is successful. Without this, every
+  /// part that completes while the phone is locked is reported as failed and retried.
+  private func isLockedDeviceCleanupError(_ error: Error, response: URLResponse?) -> Bool {
+    let nsError = error as NSError
+    guard nsError.domain == NSPOSIXErrorDomain, nsError.code == Int(EPERM) else { return false }
+    guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return false }
+    print("⚠️ Part finished with EPERM but HTTP \(http.statusCode); device is locked, treating as success")
+    return true
+  }
+
+  private func isConnectivityError(_ error: Error) -> Bool {
+    let nsError = error as NSError
+    return nsError.domain == NSURLErrorDomain && UploadSession.connectivityErrorCodes.contains(nsError.code)
+  }
+
+  /// Runs `startPendingParts` after `delay`, holding the background assertion until the timer
+  /// has fired. A bare `asyncAfter` would never fire once iOS suspends the app, leaving the
+  /// upload stuck with no task at the daemon to wake us.
+  private func scheduleRetry(after delay: TimeInterval) {
+    pendingRetries += 1
+    backgroundActivity.begin()
+    queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+      guard let self = self else { return }
+      self.pendingRetries -= 1
+      self.startPendingParts()
+      self.releaseBackgroundActivityIfIdle()
+    }
+  }
+
+  /// Once every pending part is at the daemon and no retry timer is outstanding, the app has
+  /// nothing left to do in-process and can be suspended; iOS wakes it for the next callback.
+  private func releaseBackgroundActivityIfIdle() {
+    guard pendingRetries == 0 else { return }
+    backgroundActivity.end()
   }
 
   /// Single exit point: settles the continuation exactly once, invalidates the session and
@@ -230,6 +329,13 @@ final class UploadSession: NSObject {
     if parts.count > 1 {
       try? FileManager.default.removeItem(at: partsDirectory)
     }
+    // If the app was woken via handleEventsForBackgroundURLSession, this settles the system's
+    // completion handler. Invalidating above can pre-empt `urlSessionDidFinishEvents`, so do
+    // it here as well (idempotent).
+    NitroCloudUploaderBackgroundEvents.unregister(identifier: sessionIdentifier)
+    NitroCloudUploaderBackgroundEvents.didFinishEvents(for: sessionIdentifier)
+    pendingRetries = 0
+    backgroundActivity.end()
     continuation.resume(with: result)
   }
 
@@ -250,15 +356,74 @@ final class UploadSession: NSObject {
   // MARK: - Part bodies
 
   /// Single-URL uploads PUT the source file itself; multipart parts are copied out first.
+  ///
+  /// Either way the body file is read by nsurlsessiond, a separate process, possibly after the
+  /// user has locked the phone. A file protected `.complete` or `.completeUnlessOpen` (the
+  /// default when the app has the Data Protection capability, or when the recorder sets it)
+  /// is unreadable then: the daemon fails with `NSPOSIXErrorDomain 1` or an immediate
+  /// "Cannot read file", and the part never leaves the device until the phone is unlocked.
+  /// `.completeUntilFirstUserAuthentication` is what Apple DTS recommends for files that must
+  /// be transferred in the background; it only needs the device to have been unlocked once
+  /// since boot.
   private func bodyFileURL(for part: UploadPart) throws -> URL {
     if parts.count == 1 {
+      Self.relaxDataProtection(at: sourceURL)
       return sourceURL
     }
     let fileManager = FileManager.default
-    try fileManager.createDirectory(at: partsDirectory, withIntermediateDirectories: true)
+    try fileManager.createDirectory(
+      at: partsDirectory,
+      withIntermediateDirectories: true,
+      attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+    )
     let partURL = partsDirectory.appendingPathComponent("part-\(part.partNumber)", isDirectory: false)
     try copyRange(of: part, to: partURL)
+    Self.relaxDataProtection(at: partURL)
     return partURL
+  }
+
+  /// Lowers `.complete` / `.completeUnlessOpen` to `.completeUntilFirstUserAuthentication` so
+  /// the background daemon can read the file while the device is locked. Anything already at
+  /// that level or `.none` is left alone. Best effort: a failure here is logged, not thrown —
+  /// the upload may still succeed if the phone stays unlocked.
+  static func relaxDataProtection(at url: URL) {
+    let fileManager = FileManager.default
+    do {
+      let attributes = try fileManager.attributesOfItem(atPath: url.path)
+      let current = attributes[.protectionKey] as? FileProtectionType
+      guard current == .complete || current == .completeUnlessOpen else { return }
+      try fileManager.setAttributes(
+        [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+        ofItemAtPath: url.path
+      )
+      print("🔓 Relaxed data protection of \(url.lastPathComponent) from \(current!.rawValue) so the background session can read it while locked")
+    } catch {
+      print("⚠️ Could not adjust data protection of \(url.lastPathComponent): \(error.localizedDescription)")
+    }
+  }
+
+  /// nsurlsessiond writes each task's response body to `Library/Caches/com.apple.nsurlsessiond`
+  /// inside *our* container. If the app has the Data Protection capability, Caches inherits
+  /// `.complete`, the daemon cannot touch that directory while the phone is locked, and even a
+  /// successful PUT comes back as `NSPOSIXErrorDomain 1`. Pre-create the directory with a
+  /// class the daemon can use. Idempotent; called once per upload.
+  static func prepareDaemonCacheDirectory() {
+    let fileManager = FileManager.default
+    guard let caches = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
+    let daemonDir = caches.appendingPathComponent("com.apple.nsurlsessiond", isDirectory: true)
+    do {
+      if !fileManager.fileExists(atPath: daemonDir.path) {
+        try fileManager.createDirectory(
+          at: daemonDir,
+          withIntermediateDirectories: true,
+          attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+        )
+      } else {
+        relaxDataProtection(at: daemonDir)
+      }
+    } catch {
+      print("⚠️ Could not prepare nsurlsessiond cache directory: \(error.localizedDescription)")
+    }
   }
 
   private func removeBodyFile(for part: UploadPart) {

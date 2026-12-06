@@ -103,21 +103,21 @@ const SINGLE_UPLOAD_URL = `${BASE_URL}/single-upload`;
 
 ## 🧠 Overview
 
-| Feature                           | Implementation                            |
-| --------------------------------- | ----------------------------------------- |
-| Large file uploads (audio/video)  | Native                                    |
-| Multipart / presigned URL uploads | S3-compatible                             |
-| Cloudflare R2                     | Tested                                    |
-| Backblaze B2                      | Tested                                    |
-| S3-compatible storage             | Standard API                              |
-| Background uploads                | URLSession.background / ForegroundService |
-| Pause/Resume                      | Task suspension                           |
-| Cancel                            | Job cancellation                          |
-| Network monitoring                | Auto-pause/resume on connection loss      |
-| Progress tracking                 | Real-time events (byte-level)             |
-| Progress notifications            | Android foreground-service notification   |
-| Parallel chunk uploads            | Configurable (default: 3)                 |
-| ETag collection                   | Automatic                                 |
+| Feature                           | Implementation                                       |
+| --------------------------------- | ---------------------------------------------------- |
+| Large file uploads (audio/video)  | Native                                               |
+| Multipart / presigned URL uploads | S3-compatible                                        |
+| Cloudflare R2                     | Tested                                               |
+| Backblaze B2                      | Tested                                               |
+| S3-compatible storage             | Standard API                                         |
+| Background uploads                | URLSession.background / ForegroundService            |
+| Pause/Resume                      | Task suspension                                      |
+| Cancel                            | Job cancellation                                     |
+| Network monitoring                | Events; Android auto-waits, iOS defers to URLSession |
+| Progress tracking                 | Real-time events (byte-level)                        |
+| Progress notifications            | Android foreground-service notification              |
+| Parallel chunk uploads            | Configurable (default: 3)                            |
+| ETag collection                   | Automatic                                            |
 
 ---
 
@@ -159,7 +159,7 @@ CloudUploader.addListener('upload-progress', (e) => {
   );
 });
 
-// startUpload(uploadId, filePath, uploadUrls, maxParallel = 3, showNotification = true)
+// startUpload(uploadId, filePath, uploadUrls, maxParallel = 3, showNotification = true, contentType = "application/octet-stream")
 const result = await CloudUploader.startUpload(
   newUploadId,
   filePath,
@@ -181,6 +181,38 @@ const result = await CloudUploader.startUpload(
 | **Android**          | ✅ Fully Supported |
 | **iOS Simulator**    | ✅ Works           |
 | **Android Emulator** | ✅ Works           |
+
+### iOS Requirements
+
+Uploads run in a `URLSession.background`, so the bytes keep moving after the app is backgrounded or even suspended. iOS wakes the app to deliver the session's events — but only if the app answers `handleEventsForBackgroundURLSession`. Add this to `AppDelegate.swift`:
+
+```swift
+import NitroCloudUploader
+
+func application(
+  _ application: UIApplication,
+  handleEventsForBackgroundURLSession identifier: String,
+  completionHandler: @escaping () -> Void
+) {
+  if NitroCloudUploaderBackgroundEvents.handleEvents(
+    forBackgroundURLSession: identifier,
+    completionHandler: completionHandler
+  ) {
+    return // ours; the library calls completionHandler when the session is drained
+  }
+  completionHandler() // not ours
+}
+```
+
+Objective-C AppDelegates: `#import <NitroCloudUploader/NitroCloudUploader-Swift.h>` and call `[NitroCloudUploaderBackgroundEvents handleEventsForBackgroundURLSession:identifier completionHandler:completionHandler]`.
+
+Without it, iOS logs `Background URLSession completion handler not called`, and after a few offences stops waking the app for the library's sessions — uploads then only complete while the app is in the foreground.
+
+Notes:
+
+- No `UIBackgroundModes` entry is needed for the upload itself. Your _recorder_ may still need `audio` to keep recording.
+- The library does not pause uploads on network loss on iOS any more (it emits `network-lost` / `network-restored` only): the background session already waits for connectivity, and suspending its tasks from the app could strand them once the app was suspended. Connectivity errors do not consume retry attempts.
+- If the app is **terminated** mid-upload, the daemon finishes the in-flight parts, but the JS promise is gone. On next launch reconcile against your backend (list uploaded parts / `HEAD` the object) rather than assuming the upload failed.
 
 ### Android Requirements
 

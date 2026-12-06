@@ -17,7 +17,6 @@ final class NitroCloudUploader: HybridNitroCloudUploaderSpec {
   private var listeners: [String: [(UploadProgressEvent) -> Void]] = [:]
   private var currentUpload: UploadSession?
   private var isNetworkAvailable = true
-  private var pausedForNetwork = false
 
   override init() {
     super.init()
@@ -36,7 +35,8 @@ final class NitroCloudUploader: HybridNitroCloudUploaderSpec {
     filePath: String,
     uploadUrls: [String],
     maxParallel: Double?,
-    showNotification: Bool?
+    showNotification: Bool?,
+    contentType: String?
   ) throws -> Promise<UploadResult> {
     // showNotification is Android-only (foreground service). iOS uses URLSession.background.
     return Promise.async {
@@ -49,7 +49,8 @@ final class NitroCloudUploader: HybridNitroCloudUploaderSpec {
       let parts = try UploadPartPlan.make(fileSize: file.size, uploadUrls: uploadUrls)
       let requestedParallel = maxParallel.flatMap { $0.isFinite ? Int($0) : nil } ?? Self.defaultParallel
       let parallel = max(1, min(10, requestedParallel))
-      let resolvedContentType = Self.defaultContentType
+      let trimmedContentType = contentType?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      let resolvedContentType = trimmedContentType.isEmpty ? Self.defaultContentType : trimmedContentType
 
       let session = UploadSession(
         uploadId: uploadId,
@@ -60,7 +61,6 @@ final class NitroCloudUploader: HybridNitroCloudUploaderSpec {
         delegate: self
       )
       self.currentUpload = session
-      self.pausedForNetwork = false
       defer {
         if self.currentUpload === session {
           self.currentUpload = nil
@@ -114,8 +114,6 @@ final class NitroCloudUploader: HybridNitroCloudUploaderSpec {
     return Promise.async {
       let session = try self.activeSession(for: uploadId)
       session.pause()
-      // A manual pause must not be undone by a later network-restored event.
-      self.pausedForNetwork = false
       self.emit(self.event("upload-paused", uploadId: uploadId))
     }
   }
@@ -124,7 +122,6 @@ final class NitroCloudUploader: HybridNitroCloudUploaderSpec {
     return Promise.async {
       let session = try self.activeSession(for: uploadId)
       session.resume()
-      self.pausedForNetwork = false
       self.emit(self.event("upload-resumed", uploadId: uploadId))
     }
   }
@@ -202,6 +199,15 @@ final class NitroCloudUploader: HybridNitroCloudUploaderSpec {
 
   // MARK: - Network monitoring
 
+  /// Reports connectivity to JS (`network-lost` / `network-restored`, `UploadState.isNetworkAvailable`).
+  ///
+  /// It deliberately does NOT pause the upload any more. The tasks live in a background
+  /// `URLSession`, which already waits for connectivity on its own. Suspending them from here
+  /// was the background killer: with the app backgrounded (and especially locked), iOS flaps
+  /// the path (Wi-Fi ↔ cellular, radio sleep) → we suspended every task → the app got
+  /// suspended before the "restored" callback could run → nothing ever resumed the tasks and
+  /// nothing woke the app, because a suspended task gives the daemon no reason to. Result:
+  /// uploads that only ever finished while the app was in the foreground.
   private func startNetworkMonitoring() {
     networkMonitor.pathUpdateHandler = { [weak self] path in
       guard let self = self else { return }
@@ -211,20 +217,11 @@ final class NitroCloudUploader: HybridNitroCloudUploaderSpec {
 
       if wasAvailable && !isAvailable {
         print("📡 Network lost")
-        if let session = self.currentUpload, !session.isPaused {
-          session.pause()
-          self.pausedForNetwork = true
-        }
         if let uploadId = self.currentUpload?.uploadId {
           self.emit(self.event("network-lost", uploadId: uploadId))
         }
       } else if !wasAvailable && isAvailable {
         print("📡 Network restored")
-        // Only undo a pause we caused ourselves; a user pause stays paused.
-        if self.pausedForNetwork {
-          self.currentUpload?.resume()
-          self.pausedForNetwork = false
-        }
         if let uploadId = self.currentUpload?.uploadId {
           self.emit(self.event("network-restored", uploadId: uploadId))
         }

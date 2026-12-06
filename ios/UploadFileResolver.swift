@@ -20,6 +20,10 @@ enum UploadFileResolver {
       guard let size = (attributes[.size] as? NSNumber)?.int64Value else {
         throw UploadError.fileSizeUnavailable(path)
       }
+      // Surfaced in Console.app: a `.complete` / `.completeUnlessOpen` file here is the reason a
+      // background upload only works while the phone is unlocked.
+      let protection = (attributes[.protectionKey] as? FileProtectionType)?.rawValue ?? "unknown"
+      print("📄 Upload source \(URL(fileURLWithPath: path).lastPathComponent): \(size) bytes, data protection = \(protection)")
       return UploadFile(url: URL(fileURLWithPath: path), size: size)
     }
     throw UploadError.fileNotFound(filePath)

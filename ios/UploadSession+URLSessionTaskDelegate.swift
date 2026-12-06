@@ -21,4 +21,10 @@ extension UploadSession: URLSessionTaskDelegate {
       self.handleCompletion(task: task, error: error)
     }
   }
+
+  /// The system has delivered every queued event for a background session after waking the
+  /// app. Settles the completion handler the AppDelegate handed us (if any), otherwise a no-op.
+  func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+    NitroCloudUploaderBackgroundEvents.didFinishEvents(for: sessionIdentifier)
+  }
 }

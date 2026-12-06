@@ -1,8 +1,11 @@
 package com.margelo.nitro.nitroclouduploader
 
+import android.app.ForegroundServiceStartNotAllowedException
 import android.content.Context
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import androidx.annotation.Keep
 import com.facebook.proguard.annotations.DoNotStrip
 import com.margelo.nitro.core.Promise
@@ -61,6 +64,22 @@ class NitroCloudUploader(
             .isSuccess
     }
 
+    /**
+     * Keeps the CPU running while a PUT is on the wire. The manifest has declared `WAKE_LOCK`
+     * since day one but nothing ever acquired one, so once the screen went off the socket
+     * writer thread got descheduled by Doze / app standby and the PUT died with a socket
+     * timeout — unless the foreground service happened to be up. Reference counting is off;
+     * the lock is held while [activeUploads] is non-empty and leased in [WAKE_LOCK_LEASE_MS]
+     * slices that are renewed from progress callbacks, so a hung upload cannot pin the CPU.
+     */
+    private val wakeLock: PowerManager.WakeLock? by lazy {
+        val pm = appContext?.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NitroCloudUploader:upload")?.apply {
+            setReferenceCounted(false)
+        }
+    }
+    private val lastWakeLockRenewNanos = java.util.concurrent.atomic.AtomicLong(0)
+
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(30, TimeUnit.SECONDS)
@@ -87,6 +106,7 @@ class NitroCloudUploader(
         uploadUrls: Array<String>,
         maxParallel: Double?,
         showNotification: Boolean?,
+        contentType: String?,
     ): Promise<UploadResult> {
         if (uploadId.isBlank()) {
             return Promise.rejected(IllegalArgumentException("Upload ID cannot be empty"))
@@ -106,7 +126,8 @@ class NitroCloudUploader(
         }
 
         val parallel = maxParallel?.toInt()?.coerceIn(1, 10) ?: DEFAULT_PARALLEL
-        val mediaType = DEFAULT_CONTENT_TYPE.toMediaTypeOrNull()
+        val resolvedContentType = contentType?.trim().takeUnless { it.isNullOrEmpty() } ?: DEFAULT_CONTENT_TYPE
+        val mediaType = resolvedContentType.toMediaTypeOrNull() ?: DEFAULT_CONTENT_TYPE.toMediaTypeOrNull()
 
         println("🚀 Starting upload $uploadId: ${upload.totalBytes} bytes, ${upload.parts.size} part(s), parallel=$parallel, contentType=$mediaType")
 
@@ -114,6 +135,7 @@ class NitroCloudUploader(
         val deferred = scope.async(start = CoroutineStart.LAZY) { runUpload(upload, parallel, mediaType) }
         upload.job = deferred
         activeUploads[uploadId] = upload
+        acquireWakeLock()
         deferred.start()
 
         return Promise.async {
@@ -150,6 +172,7 @@ class NitroCloudUploader(
         // Release a writer blocked in the pause gate so it notices the closed socket.
         upload.pauseGate.resume()
         finishForegroundService(upload, terminalMessage = null, success = false)
+        if (activeUploads.isEmpty()) releaseWakeLock()
         emit(event("upload-cancelled", uploadId))
         return Promise.resolved(Unit)
     }
@@ -184,6 +207,7 @@ class NitroCloudUploader(
         networkMonitor?.stop()
         activeUploads.values.forEach { it.job.cancel() }
         activeUploads.clear()
+        releaseWakeLock()
         listeners.clear()
         scope.cancel()
     }
@@ -228,6 +252,7 @@ class NitroCloudUploader(
             throw e
         } finally {
             activeUploads.remove(upload.uploadId, upload)
+            if (activeUploads.isEmpty()) releaseWakeLock()
         }
     }
 
@@ -342,6 +367,7 @@ class NitroCloudUploader(
 
     private fun emitProgress(upload: ActiveUpload, force: Boolean) {
         if (!upload.shouldEmitProgress(force)) return
+        renewWakeLock()
         emit(
             event(
                 "upload-progress",
@@ -400,7 +426,47 @@ class NitroCloudUploader(
             UploadForegroundService.start(ctx, upload.uploadId)
             upload.foregroundServiceStarted = true
         } catch (e: Exception) {
-            println("⚠️ Failed to start foreground service: ${e.message}")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
+                // startUpload() was called while the app was already in the background and no
+                // exemption applied (no visible activity, no other FGS of ours running). Android
+                // 12+ refuses the FGS; the upload still runs on the wake lock, but the process
+                // is now a plain background one. Start uploads from the foreground, or from
+                // inside an already-running foreground service (e.g. the recorder's).
+                println("⚠️ Foreground service refused: app is in the background (Android 12+ restriction). Upload continues without it.")
+            } else {
+                println("⚠️ Failed to start foreground service: ${e.message}")
+            }
+        }
+    }
+
+    // endregion
+
+    // region Wake lock
+
+    private fun acquireWakeLock() {
+        val lock = wakeLock ?: return
+        try {
+            lock.acquire(WAKE_LOCK_LEASE_MS)
+            lastWakeLockRenewNanos.set(System.nanoTime())
+        } catch (e: Exception) {
+            println("⚠️ Failed to acquire wake lock: ${e.message}")
+        }
+    }
+
+    /** Re-leases the lock while bytes are still moving; throttled so it costs nothing on the hot path. */
+    private fun renewWakeLock() {
+        val now = System.nanoTime()
+        if (now - lastWakeLockRenewNanos.get() < WAKE_LOCK_RENEW_INTERVAL_NANOS) return
+        if (activeUploads.isEmpty()) return
+        acquireWakeLock()
+    }
+
+    private fun releaseWakeLock() {
+        val lock = wakeLock ?: return
+        try {
+            if (lock.isHeld) lock.release()
+        } catch (e: Exception) {
+            println("⚠️ Failed to release wake lock: ${e.message}")
         }
     }
 
@@ -434,5 +500,7 @@ class NitroCloudUploader(
         const val MAX_ATTEMPTS = 3
         const val RETRY_BASE_DELAY_MS = 1_000L
         const val DEFAULT_CONTENT_TYPE = "application/octet-stream"
+        const val WAKE_LOCK_LEASE_MS = 10L * 60 * 1000 // 10 min, renewed while progress flows
+        const val WAKE_LOCK_RENEW_INTERVAL_NANOS = 60_000_000_000L // renew at most once a minute
     }
 }

@@ -10558,18 +10558,25 @@ __metadata:
   languageName: node
   linkType: hard
 
-"nitrogen@npm:^0.35.9":
-  version: 0.35.10
-  resolution: "nitrogen@npm:0.35.10"
+"nitro-core@npm:0.37.2":
+  version: 0.37.2
+  resolution: "nitro-core@npm:0.37.2"
+  checksum: 10c0/03f5a50ed5a88777e10851de80808f8576a49443b48cbd933016a87bbc4b6d1381c98701ae0ebfc1163624e33214a760e4033c132daf931268db6f0e8c2cafd1
+  languageName: node
+  linkType: hard
+
+"nitrogen@npm:^0.37.2":
+  version: 0.37.2
+  resolution: "nitrogen@npm:0.37.2"
   dependencies:
     chalk: "npm:^5.3.0"
-    react-native-nitro-modules: "npm:^0.35.10"
+    nitro-core: "npm:0.37.2"
     ts-morph: "npm:^28.0.0"
     yargs: "npm:^18.0.0"
     zod: "npm:^4.4.3"
   bin:
     nitrogen: lib/index.js
-  checksum: 10c0/3ef8a6b558e5080e894104c7731dacc5dc85623642a3d453a392fbbbf01d8bbba7e7f31deb4bc4fda14b3c61088882566b1b8434c6e9e676742693cab63f8019
+  checksum: 10c0/cf6bbbd07ec14afd0d7fd55f9f071093962efb328a98dd9809f224c57e97a0259d624a0b6dae2116c5043c8a04f744f4fb6160ffc4e93694f630763c022fa4f9
   languageName: node
   linkType: hard
 
@@ -11607,7 +11614,7 @@ __metadata:
     eslint-plugin-prettier: "npm:^5.5.4"
     jest: "npm:^29.7.0"
     lefthook: "npm:^2.0.3"
-    nitrogen: "npm:^0.35.9"
+    nitrogen: "npm:^0.37.2"
     prettier: "npm:^2.8.8"
     react: "npm:19.2.3"
     react-native: "npm:0.85.3"
@@ -11623,7 +11630,7 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"react-native-nitro-modules@npm:^0.35.10, react-native-nitro-modules@npm:^0.35.9":
+"react-native-nitro-modules@npm:^0.35.9":
   version: 0.35.10
   resolution: "react-native-nitro-modules@npm:0.35.10"
   peerDependencies:
