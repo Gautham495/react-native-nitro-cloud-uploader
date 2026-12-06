@@ -11,23 +11,10 @@ import Foundation
 /// waking the app for our sessions at all — at which point uploads "work in the foreground
 /// but not in the background".
 ///
-/// Wire it up in `AppDelegate.swift`:
-///
-/// ```swift
-/// import NitroCloudUploader
-///
-/// func application(
-///   _ application: UIApplication,
-///   handleEventsForBackgroundURLSession identifier: String,
-///   completionHandler: @escaping () -> Void
-/// ) {
-///   if NitroCloudUploaderBackgroundEvents.handleEvents(forBackgroundURLSession: identifier, completionHandler: completionHandler) {
-///     return
-///   }
-///   // ...other libraries' sessions...
-///   completionHandler()
-/// }
-/// ```
+/// The app must NOT `import NitroCloudUploader`: a Nitro pod's module exposes C++ headers, and
+/// an app target that imports it has to build all of them (and fails). The class and its
+/// selector are fixed Objective-C names instead, so the AppDelegate looks them up at runtime.
+/// See the README for the AppDelegate snippet.
 @objc(NitroCloudUploaderBackgroundEvents)
 public final class NitroCloudUploaderBackgroundEvents: NSObject {
 
@@ -47,7 +34,7 @@ public final class NitroCloudUploaderBackgroundEvents: NSObject {
   /// Call from `application(_:handleEventsForBackgroundURLSession:completionHandler:)`.
   /// Returns `false` (and does nothing) for identifiers that are not ours, so the app can
   /// route them to other libraries.
-  @objc
+  @objc(handleEventsForBackgroundURLSession:completionHandler:)
   @discardableResult
   public static func handleEvents(
     forBackgroundURLSession identifier: String,

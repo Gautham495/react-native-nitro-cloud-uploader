@@ -1,8 +1,8 @@
 import UIKit
+import ObjectiveC
 import React
 import React_RCTAppDelegate
 import ReactAppDependencyProvider
-import NitroCloudUploader
 
 @main
 class AppDelegate: UIResponder, UIApplicationDelegate {
@@ -22,7 +22,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
     delegate.dependencyProvider = RCTAppDependencyProvider()
 
-    // Keep strong references.
+    // Keep strong references. The window is created and React Native is started in
+    // SceneDelegate: apps built with the iOS 27 SDK must use the UIScene life cycle.
     reactNativeDelegate = delegate
     reactNativeFactory = factory
 
@@ -31,20 +32,16 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
   // MARK: - Background URLSession events
   //
-  // iOS calls this when a background URLSession that we created has finished delivering
-  // events while the app was suspended or terminated. The library's helper matches the
-  // session identifier prefix it uses internally and invokes `completionHandler` once the
-  // session has drained its events. Non-matching identifiers (another library's sessions)
-  // fall through to the plain `completionHandler()` call so the system is never left waiting.
-  //
-  // Without this, iOS logs "Background URLSession completion handler not called" and
-  // eventually stops waking the app for the library's sessions.
+  // iOS calls this when a background URLSession created by the uploader has finished
+  // delivering events while the app was suspended or terminated. If the session belongs to
+  // the uploader, the library calls `completionHandler` once the session is drained;
+  // otherwise it is called here so the system is never left waiting.
   func application(
     _ application: UIApplication,
     handleEventsForBackgroundURLSession identifier: String,
     completionHandler: @escaping () -> Void
   ) {
-    if NitroCloudUploaderBackgroundEvents.handleEvents(
+    if NitroCloudUploaderHook.handleEvents(
       forBackgroundURLSession: identifier,
       completionHandler: completionHandler
     ) {
@@ -70,5 +67,31 @@ class ReactNativeDelegate: RCTDefaultReactNativeFactoryDelegate {
       withExtension: "jsbundle"
     )
 #endif
+  }
+}
+
+// MARK: - Uploader hook
+
+/// Calls react-native-nitro-cloud-uploader's background-session handler without importing
+/// its module (a Nitro pod's module exposes C++ headers the app target can't build).
+enum NitroCloudUploaderHook {
+  static func handleEvents(
+    forBackgroundURLSession identifier: String,
+    completionHandler: @escaping () -> Void
+  ) -> Bool {
+    guard let cls: AnyClass = NSClassFromString("NitroCloudUploaderBackgroundEvents") else {
+      return false
+    }
+    let selector = NSSelectorFromString("handleEventsForBackgroundURLSession:completionHandler:")
+    guard let method = class_getClassMethod(cls, selector) else {
+      return false
+    }
+
+    typealias Handler = @convention(c) (
+      AnyClass, Selector, NSString, @convention(block) () -> Void
+    ) -> ObjCBool
+
+    let handler = unsafeBitCast(method_getImplementation(method), to: Handler.self)
+    return handler(cls, selector, identifier as NSString, completionHandler).boolValue
   }
 }

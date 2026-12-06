@@ -132,7 +132,7 @@ const SINGLE_UPLOAD_URL = `${BASE_URL}/single-upload`;
 
 Chunks: exactly one per URL. One URL uploads the whole file in one PUT. Several URLs use `partSize = max(ceil(fileSize / urls), 5 MiB)` — S3-compatible services reject non-final parts below 5 MiB — so the file must be larger than `(urls − 1) × 5 MiB`, otherwise `startUpload` rejects with a clear message.
 
-Retries: 3 attempts per chunk with 1 s / 2 s backoff for network errors, 408/429/5xx. Other 4xx (e.g. `403 SignatureDoesNotMatch`) fail immediately. `chunk-failed` is emitted only when a chunk is given up on. Content-Type is sent as `application/octet-stream`; if your presigned URL is signed with a Content-Type, sign it with that value.
+Retries: 3 attempts per chunk with 1 s / 2 s backoff for network errors, 408/429/5xx. Other 4xx (e.g. `403 SignatureDoesNotMatch`) fail immediately. `chunk-failed` is emitted only when a chunk is given up on. Content-Type defaults to `application/octet-stream`; if your presigned URL is signed with a Content-Type, pass that value as the `contentType` argument of `startUpload`.
 
 ---
 
@@ -169,6 +169,18 @@ const result = await CloudUploader.startUpload(
 );
 // result.etags is in part order — pass it to your complete-upload endpoint.
 // Single URL: pass [presignedUrl]; the ETag is optional there.
+
+// Optional 6th argument: the Content-Type header sent on every PUT.
+// If your backend signs a Content-Type into the presigned URL, pass the same value,
+// otherwise S3/R2 answers 403 SignatureDoesNotMatch.
+await CloudUploader.startUpload(
+  id,
+  filePath,
+  [presignedUrl],
+  1,
+  false,
+  'audio/aac'
+);
 ```
 
 ---
@@ -184,35 +196,89 @@ const result = await CloudUploader.startUpload(
 
 ### iOS Requirements
 
-Uploads run in a `URLSession.background`, so the bytes keep moving after the app is backgrounded or even suspended. iOS wakes the app to deliver the session's events — but only if the app answers `handleEventsForBackgroundURLSession`. Add this to `AppDelegate.swift`:
+Uploads run in a background `URLSession`, so the bytes keep moving after the app is backgrounded or suspended. When a session finishes while the app is not running, iOS wakes the app and calls `handleEventsForBackgroundURLSession` on your AppDelegate. You have to forward that call to the library.
+
+**Do not `import NitroCloudUploader` in your app.** A Nitro module exposes C++ headers, and an app target that imports it fails to build (`Could not build Objective-C module 'NitroCloudUploader'`, `'BorrowingReference.hpp' file not found`). The hook below reaches the library through the Objective-C runtime instead, so it needs no import and no Podfile change.
+
+Add both pieces to `AppDelegate.swift`.
+
+**1. The helper** (paste at the bottom of the file, and add `import ObjectiveC` at the top):
 
 ```swift
-import NitroCloudUploader
+enum NitroCloudUploaderHook {
+  static func handleEvents(
+    forBackgroundURLSession identifier: String,
+    completionHandler: @escaping () -> Void
+  ) -> Bool {
+    guard let cls: AnyClass = NSClassFromString("NitroCloudUploaderBackgroundEvents") else {
+      return false
+    }
+    let selector = NSSelectorFromString("handleEventsForBackgroundURLSession:completionHandler:")
+    guard let method = class_getClassMethod(cls, selector) else {
+      return false
+    }
 
+    typealias Handler = @convention(c) (
+      AnyClass, Selector, NSString, @convention(block) () -> Void
+    ) -> ObjCBool
+
+    let handler = unsafeBitCast(method_getImplementation(method), to: Handler.self)
+    return handler(cls, selector, identifier as NSString, completionHandler).boolValue
+  }
+}
+```
+
+**2. The AppDelegate method.**
+
+Bare React Native:
+
+```swift
 func application(
   _ application: UIApplication,
   handleEventsForBackgroundURLSession identifier: String,
   completionHandler: @escaping () -> Void
 ) {
-  if NitroCloudUploaderBackgroundEvents.handleEvents(
+  if NitroCloudUploaderHook.handleEvents(
     forBackgroundURLSession: identifier,
     completionHandler: completionHandler
   ) {
-    return // ours; the library calls completionHandler when the session is drained
+    return // ours: the library calls completionHandler once the session is drained
   }
   completionHandler() // not ours
 }
 ```
 
-Objective-C AppDelegates: `#import <NitroCloudUploader/NitroCloudUploader-Swift.h>` and call `[NitroCloudUploaderBackgroundEvents handleEventsForBackgroundURLSession:identifier completionHandler:completionHandler]`.
+Expo (`ExpoAppDelegate` subclass):
 
-Without it, iOS logs `Background URLSession completion handler not called`, and after a few offences stops waking the app for the library's sessions — uploads then only complete while the app is in the foreground.
+```swift
+public override func application(
+  _ application: UIApplication,
+  handleEventsForBackgroundURLSession identifier: String,
+  completionHandler: @escaping () -> Void
+) {
+  if NitroCloudUploaderHook.handleEvents(
+    forBackgroundURLSession: identifier,
+    completionHandler: completionHandler
+  ) {
+    return
+  }
+  super.application(
+    application,
+    handleEventsForBackgroundURLSession: identifier,
+    completionHandler: completionHandler
+  )
+}
+```
+
+Without the hook, iOS logs `Background URLSession completion handler not called` and can stop waking the app for the library's sessions, so uploads only complete while the app is in the foreground.
 
 Notes:
 
-- No `UIBackgroundModes` entry is needed for the upload itself. Your _recorder_ may still need `audio` to keep recording.
-- The library does not pause uploads on network loss on iOS any more (it emits `network-lost` / `network-restored` only): the background session already waits for connectivity, and suspending its tasks from the app could strand them once the app was suspended. Connectivity errors do not consume retry attempts.
-- If the app is **terminated** mid-upload, the daemon finishes the in-flight parts, but the JS promise is gone. On next launch reconcile against your backend (list uploaded parts / `HEAD` the object) rather than assuming the upload failed.
+- No `UIBackgroundModes` entry is needed for the upload itself.
+- A background session is scheduled by the system. It is the right tool for large files that must survive suspension, not for small latency-critical requests; send those with a normal request while your app is running.
+- On network loss the library emits `network-lost` / `network-restored` and leaves the tasks alone; the background session waits for connectivity itself. Connectivity errors do not consume retry attempts.
+- Files are read by a system process, possibly while the device is locked. The library lowers `NSFileProtectionComplete` / `CompleteUnlessOpen` on the file it uploads to `CompleteUntilFirstUserAuthentication` so it stays readable.
+- If the app is terminated mid-upload, the system finishes the in-flight parts but the JS promise is gone. On next launch, check your backend (list uploaded parts or `HEAD` the object) before assuming the upload failed.
 
 ### Android Requirements
 

@@ -21,6 +21,9 @@ export const CloudUploader = {
    * @param uploadUrls - Array of presigned URLs for each chunk
    * @param maxParallel - Number of chunks to upload simultaneously (default: 3)
    * @param showNotification - Show progress notification (default: true)
+   * @param contentType - `Content-Type` header sent on every PUT
+   *   (default: `application/octet-stream`). If the presigned URL was signed with a
+   *   Content-Type, pass the same value or S3/R2 answers 403 SignatureDoesNotMatch.
    * @returns Promise that resolves when upload completes with ETags
    */
   async startUpload(
@@ -28,7 +31,8 @@ export const CloudUploader = {
     filePath: string,
     uploadUrls: string[],
     maxParallel?: number,
-    showNotification?: boolean
+    showNotification?: boolean,
+    contentType?: string
   ): Promise<UploadResult> {
     try {
       return await NativeModule.startUpload(
@@ -36,7 +40,8 @@ export const CloudUploader = {
         filePath,
         uploadUrls,
         maxParallel ?? 3,
-        showNotification ?? true
+        showNotification ?? true,
+        contentType
       );
     } catch (error) {
       console.error('❌ Upload error:', error);
