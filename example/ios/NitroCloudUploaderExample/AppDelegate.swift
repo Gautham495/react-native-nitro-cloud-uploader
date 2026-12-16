@@ -51,6 +51,37 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
   }
 }
 
+// MARK: - Scene
+
+/// Named in Info.plist under UIApplicationSceneManifest as
+/// `$(PRODUCT_MODULE_NAME).SceneDelegate`.
+class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+
+  var window: UIWindow?
+
+  func scene(
+    _ scene: UIScene,
+    willConnectTo session: UISceneSession,
+    options connectionOptions: UIScene.ConnectionOptions
+  ) {
+    guard
+      let windowScene = scene as? UIWindowScene,
+      let appDelegate = UIApplication.shared.delegate as? AppDelegate,
+      let factory = appDelegate.reactNativeFactory
+    else { return }
+
+    let window = UIWindow(windowScene: windowScene)
+    self.window = window
+    appDelegate.window = window
+
+    factory.startReactNative(
+      withModuleName: "NitroCloudUploaderExample",
+      in: window,
+      launchOptions: nil
+    )
+  }
+}
+
 class ReactNativeDelegate: RCTDefaultReactNativeFactoryDelegate {
 
   override func sourceURL(for bridge: RCTBridge) -> URL? {
@@ -87,11 +118,16 @@ enum NitroCloudUploaderHook {
       return false
     }
 
+    // The block parameter must be marked @escaping. The library stores the handler and calls
+    // it later, when the session's events are drained. Without @escaping, Swift passes a
+    // non-escaping block and traps when Objective-C keeps it: "closure argument was escaped
+    // in withoutActuallyEscaping block" / "passed as @noescape to Objective-C has escaped".
     typealias Handler = @convention(c) (
-      AnyClass, Selector, NSString, @convention(block) () -> Void
+      AnyClass, Selector, NSString, @escaping @convention(block) () -> Void
     ) -> ObjCBool
 
     let handler = unsafeBitCast(method_getImplementation(method), to: Handler.self)
-    return handler(cls, selector, identifier as NSString, completionHandler).boolValue
+    let block: @convention(block) () -> Void = completionHandler
+    return handler(cls, selector, identifier as NSString, block).boolValue
   }
 }
