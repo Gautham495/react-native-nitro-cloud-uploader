@@ -6,7 +6,13 @@ import Network
 ///
 /// One part per URL: a single URL is a plain PUT of the whole file, several URLs are an
 /// S3-style multipart upload. Progress is reported as the body streams out (throttled to
-/// ~20 Hz), not per finished part. One active upload at a time.
+/// ~20 Hz), not per finished part.
+///
+/// Any number of uploads can run at once, one per `uploadId`. Each upload owns its own
+/// background `URLSession` (identifier `NitroCloudUploader.<uploadId>`), so they share no
+/// state. The only thing refused is a second upload with an `uploadId` that is still
+/// running: two background sessions with one identifier is undefined behaviour in
+/// `URLSession`, and the events for both would land on one delegate.
 final class NitroCloudUploader: HybridNitroCloudUploaderSpec {
 
   private static let defaultContentType = "application/octet-stream"
@@ -15,8 +21,26 @@ final class NitroCloudUploader: HybridNitroCloudUploaderSpec {
   private let networkMonitor = NWPathMonitor()
   private let listenerLock = NSLock()
   private var listeners: [String: [(UploadProgressEvent) -> Void]] = [:]
-  private var currentUpload: UploadSession?
-  private var isNetworkAvailable = true
+  /// Running uploads by id. Read and written only under `uploadsLock`: `startUpload` and
+  /// the other calls run on arbitrary threads via `Promise.async`.
+  private let uploadsLock = NSLock()
+  private var uploads: [String: UploadSession] = [:]
+  /// Who holds each id. An id is claimed before its `UploadSession` exists (creating one
+  /// already opens the background `URLSession` with the id's identifier), and stays claimed
+  /// after the upload ends until that session reports `didBecomeInvalidWithError`; Apple
+  /// gives no guarantee that an identifier can be reused before then.
+  private var reservations: [String: AnyObject] = [:]
+  private let networkLock = NSLock()
+  private var _isNetworkAvailable = true
+  private var isNetworkAvailable: Bool {
+    get { networkLock.lock(); defer { networkLock.unlock() }; return _isNetworkAvailable }
+    set { networkLock.lock(); _isNetworkAvailable = newValue; networkLock.unlock() }
+  }
+
+  /// Stand-in owner of an id between `reserve` and `attach`.
+  private final class Placeholder {}
+  /// If invalidation is somehow never reported, give the id back after this long.
+  private static let reservationFallbackSeconds: TimeInterval = 10
 
   override init() {
     super.init()
@@ -25,7 +49,11 @@ final class NitroCloudUploader: HybridNitroCloudUploaderSpec {
 
   deinit {
     networkMonitor.cancel()
-    currentUpload?.cancel()
+    uploadsLock.lock()
+    let running = Array(uploads.values)
+    uploads.removeAll()
+    uploadsLock.unlock()
+    running.forEach { $0.cancel() }
   }
 
   // MARK: - Public API
@@ -41,9 +69,12 @@ final class NitroCloudUploader: HybridNitroCloudUploaderSpec {
     // showNotification is Android-only (foreground service). iOS uses URLSession.background.
     return Promise.async {
       guard !uploadId.isEmpty else { throw UploadError.emptyUploadId }
-      if let existing = self.currentUpload {
-        throw UploadError.uploadAlreadyInProgress(existing.uploadId)
-      }
+
+      // Claim the id first, in one critical section, so two calls with the same id racing
+      // each other cannot both get through.
+      let placeholder = try self.reserve(uploadId)
+      var attached: UploadSession?
+      defer { self.release(uploadId, placeholder: placeholder, session: attached) }
 
       let file = try UploadFileResolver.resolve(filePath)
       let parts = try UploadPartPlan.make(fileSize: file.size, uploadUrls: uploadUrls)
@@ -60,12 +91,8 @@ final class NitroCloudUploader: HybridNitroCloudUploaderSpec {
         contentType: resolvedContentType,
         delegate: self
       )
-      self.currentUpload = session
-      defer {
-        if self.currentUpload === session {
-          self.currentUpload = nil
-        }
-      }
+      self.attach(session)
+      attached = session
 
       print("🚀 Starting upload \(uploadId): \(file.size) bytes, \(parts.count) part(s), parallel=\(parallel), contentType=\(resolvedContentType)")
       self.emit(UploadProgressEvent(
@@ -128,10 +155,12 @@ final class NitroCloudUploader: HybridNitroCloudUploaderSpec {
 
   func cancelUpload(uploadId: String) throws -> Promise<Void> {
     return Promise.async {
-      guard let session = self.currentUpload, session.uploadId == uploadId else { return }
+      self.uploadsLock.lock()
+      let session = self.uploads.removeValue(forKey: uploadId)
+      self.uploadsLock.unlock()
+      guard let session = session else { return }
       print("🛑 Cancelling upload \(uploadId)")
       session.cancel()
-      self.currentUpload = nil
       self.emit(self.event("upload-cancelled", uploadId: uploadId))
     }
   }
@@ -139,13 +168,14 @@ final class NitroCloudUploader: HybridNitroCloudUploaderSpec {
   func getUploadState(uploadId: String) throws -> Promise<UploadState> {
     return Promise.async {
       let session = try self.activeSession(for: uploadId)
+      let snapshot = session.snapshot()
       return UploadState(
         uploadId: uploadId,
-        state: session.state.rawValue,
-        progress: session.progress,
-        bytesUploaded: Double(session.bytesUploaded),
+        state: snapshot.state.rawValue,
+        progress: snapshot.progress,
+        bytesUploaded: Double(snapshot.bytesUploaded),
         totalBytes: Double(session.totalBytes),
-        isPaused: session.isPaused,
+        isPaused: snapshot.isPaused,
         isNetworkAvailable: self.isNetworkAvailable
       )
     }
@@ -191,10 +221,69 @@ final class NitroCloudUploader: HybridNitroCloudUploaderSpec {
   // MARK: - Helpers
 
   private func activeSession(for uploadId: String) throws -> UploadSession {
-    guard let session = currentUpload, session.uploadId == uploadId else {
+    uploadsLock.lock()
+    defer { uploadsLock.unlock() }
+    guard let session = uploads[uploadId] else {
       throw UploadError.noActiveUpload(uploadId)
     }
     return session
+  }
+
+  private func reserve(_ uploadId: String) throws -> Placeholder {
+    uploadsLock.lock()
+    defer { uploadsLock.unlock() }
+    if reservations[uploadId] != nil || uploads[uploadId] != nil
+      || NitroCloudUploaderBackgroundEvents.isDraining(identifier: NitroCloudUploaderBackgroundEvents.identifierPrefix + uploadId) {
+      // The last case: iOS relaunched the app for this id's transfers from a previous
+      // run, and they are still being delivered.
+      throw UploadError.uploadAlreadyInProgress(uploadId)
+    }
+    let placeholder = Placeholder()
+    reservations[uploadId] = placeholder
+    return placeholder
+  }
+
+  private func attach(_ session: UploadSession) {
+    uploadsLock.lock()
+    defer { uploadsLock.unlock() }
+    uploads[session.uploadId] = session
+    reservations[session.uploadId] = session
+  }
+
+  /// Runs when a `startUpload` ends, however it ends. The upload stops being "running"
+  /// (cancelUpload may already have removed it). The id itself is freed here only if no
+  /// session was ever created; otherwise it waits for that session's invalidation.
+  private func release(_ uploadId: String, placeholder: Placeholder, session: UploadSession?) {
+    uploadsLock.lock()
+    if let session = session {
+      if uploads[uploadId] === session {
+        uploads.removeValue(forKey: uploadId)
+      }
+    } else if reservations[uploadId] === placeholder {
+      reservations.removeValue(forKey: uploadId)
+    }
+    uploadsLock.unlock()
+
+    if let session = session {
+      DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.reservationFallbackSeconds) { [weak self] in
+        self?.releaseReservation(for: session)
+      }
+    }
+  }
+
+  /// Frees the id if `session` still holds it. Called on invalidation, and by the fallback.
+  func releaseReservation(for session: UploadSession) {
+    uploadsLock.lock()
+    defer { uploadsLock.unlock() }
+    if reservations[session.uploadId] === session {
+      reservations.removeValue(forKey: session.uploadId)
+    }
+  }
+
+  private func runningUploadIds() -> [String] {
+    uploadsLock.lock()
+    defer { uploadsLock.unlock() }
+    return Array(uploads.keys)
   }
 
   // MARK: - Network monitoring
@@ -217,12 +306,12 @@ final class NitroCloudUploader: HybridNitroCloudUploaderSpec {
 
       if wasAvailable && !isAvailable {
         print("📡 Network lost")
-        if let uploadId = self.currentUpload?.uploadId {
+        for uploadId in self.runningUploadIds() {
           self.emit(self.event("network-lost", uploadId: uploadId))
         }
       } else if !wasAvailable && isAvailable {
         print("📡 Network restored")
-        if let uploadId = self.currentUpload?.uploadId {
+        for uploadId in self.runningUploadIds() {
           self.emit(self.event("network-restored", uploadId: uploadId))
         }
       }

@@ -56,6 +56,14 @@ public final class NitroCloudUploaderBackgroundEvents: NSObject {
 
   // MARK: - Library-internal
 
+  /// `true` while a session re-attached for a relaunch (`startDraining`) still holds this
+  /// identifier. A new upload must not open a second session with the same identifier.
+  static func isDraining(identifier: String) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return drainSessions[identifier] != nil
+  }
+
   static func register(identifier: String) {
     lock.lock()
     liveIdentifiers.insert(identifier)

@@ -9,12 +9,22 @@ import Foundation
 /// Single-URL uploads PUT the source file directly. Multipart uploads copy each part into a
 /// temporary file, because background sessions can only upload from files.
 ///
-/// Background behaviour: the bytes move out of process (nsurlsessiond), but scheduling the
-/// next part and the retry backoff run here. `backgroundActivity` holds a UIApplication
-/// assertion for exactly those windows so the app is not suspended before the next task has
-/// been handed to the daemon. Connectivity errors (`NSURLErrorNotConnectedToInternet` & co.)
-/// do not consume retry attempts: the daemon already waits for connectivity, and the device
-/// cycling radios while locked must not fail an upload.
+/// Background behaviour: the bytes move out of process (nsurlsessiond). Two rules from Apple
+/// shape the scheduling:
+///  - A task created while the app is in the background is treated as discretionary and
+///    waits behind the session's resume rate limiter, whose delay doubles each time the app
+///    is woken. So parts are handed to the daemon up front, while the app is still in the
+///    foreground (up to `queuedBytesLimit` of part files), and `httpMaximumConnectionsPerHost`
+///    caps how many run at once, instead of feeding parts one batch at a time from
+///    completion callbacks.
+///  - A process timer does not fire once iOS suspends the app. Retries are therefore new
+///    tasks created immediately with `earliestBeginDate` set, held by the daemon, not
+///    `asyncAfter` timers kept alive by a background-task assertion.
+/// `backgroundActivity` still covers the short in-process window after a callback (copying a
+/// part out of the source file, creating its task). Connectivity errors
+/// (`NSURLErrorNotConnectedToInternet` & co.) do not consume retry attempts: the daemon
+/// already waits for connectivity, and the device cycling radios while locked must not fail
+/// an upload.
 final class UploadSession: NSObject {
 
   enum State: String {
@@ -24,6 +34,9 @@ final class UploadSession: NSObject {
   static let maxAttemptsPerPart = 3
   static let maxConnectivityRetriesPerPart = 20
   static let progressEmitInterval: TimeInterval = 0.05
+  /// Upper bound on part files copied out and queued at the daemon at once. Everything fits
+  /// for typical recordings; for multi-GB files the rest is queued as parts finish.
+  static let queuedBytesLimit: Int64 = 1 << 30
 
   /// Failures that mean "no network right now", not "the server rejected the part".
   static let connectivityErrorCodes: Set<Int> = [
@@ -36,6 +49,9 @@ final class UploadSession: NSObject {
     NSURLErrorCallIsActive,
     NSURLErrorDataNotAllowed,
     NSURLErrorBackgroundSessionWasDisconnected,
+    // With every part queued up front, a part can wait its turn for a connection; a timeout
+    // then says nothing about the server and must not use up one of its attempts.
+    NSURLErrorTimedOut,
   ]
 
   let uploadId: String
@@ -62,7 +78,7 @@ final class UploadSession: NSObject {
   private var completedParts: Set<Int> = []
   private var attempts: [Int: Int] = [:]                     // part index -> attempts so far
   private var connectivityRetries: [Int: Int] = [:]          // part index -> connectivity retries so far
-  private var pendingRetries = 0                             // retry timers not yet fired
+  private var pendingRetries = 0                             // always 0 now: retries live at the daemon
   private let backgroundActivity: BackgroundActivity
   private var etags: [String]
   private var completedBytes: Int64 = 0
@@ -96,6 +112,12 @@ final class UploadSession: NSObject {
     let config = URLSessionConfiguration.background(withIdentifier: sessionIdentifier)
     config.isDiscretionary = false
     config.sessionSendsLaunchEvents = true
+    // Every part may be queued at once; this is what keeps only `maxParallel` on the wire.
+    // (Over HTTP/2 several parts can share one connection, so this is a ceiling on
+    // connections, not an exact count of parts in flight.)
+    config.httpMaximumConnectionsPerHost = maxParallel
+    // Queued parts may wait for a free connection; give them room before timing out.
+    config.timeoutIntervalForRequest = 300
     self.urlSession = URLSession(configuration: config, delegate: self, delegateQueue: nil)
     NitroCloudUploaderBackgroundEvents.register(identifier: sessionIdentifier)
   }
@@ -105,6 +127,13 @@ final class UploadSession: NSObject {
   func start() async throws -> UploadResult {
     return try await withCheckedThrowingContinuation { continuation in
       queue.async {
+        // cancel() ran before start() got here: settle as cancelled without uploading.
+        if self.state == .cancelled {
+          self.urlSession.invalidateAndCancel()
+          NitroCloudUploaderBackgroundEvents.unregister(identifier: self.sessionIdentifier)
+          continuation.resume(returning: UploadResult(uploadId: self.uploadId, success: false, etags: []))
+          return
+        }
         self.continuation = continuation
         self.state = .uploading
         self.backgroundActivity.begin()
@@ -115,12 +144,25 @@ final class UploadSession: NSObject {
     }
   }
 
+  /// Apple: `suspend()` on a background task is not a user-level pause; the daemon may keep
+  /// transferring. Pausing therefore cancels the parts that are not finished and resuming
+  /// queues them again. A part restarts from its first byte; a single-URL upload restarts
+  /// the whole file.
   func pause() {
     queue.async {
       guard self.state == .uploading else { return }
       self.state = .paused
-      // A suspended task produces no traffic and is not subject to timeouts.
-      self.activeTasks.values.forEach { $0.suspend() }
+      let running = self.activeTasks
+      self.activeTasks.removeAll()
+      for (index, task) in running {
+        // Forget the task first so its "cancelled" completion is ignored.
+        self.partIndexByTaskId.removeValue(forKey: task.taskIdentifier)
+        self.inFlightBytes[index] = nil
+        task.cancel()
+        self.removeBodyFile(for: self.parts[index])
+      }
+      self.recomputeBytesUploaded()
+      self.reportProgress(force: true)
     }
   }
 
@@ -129,14 +171,24 @@ final class UploadSession: NSObject {
       guard self.state == .paused else { return }
       self.state = .uploading
       self.backgroundActivity.begin()
-      self.activeTasks.values.forEach { $0.resume() }
       self.startPendingParts()
       self.releaseBackgroundActivityIfIdle()
     }
   }
 
+  /// A consistent copy of the numbers `getUploadState` reports. Call from any thread except
+  /// `queue` itself.
+  func snapshot() -> (state: State, progress: Double, bytesUploaded: Int64, isPaused: Bool) {
+    return queue.sync { (state, progress, bytesUploaded, isPaused) }
+  }
+
   func cancel() {
     queue.async {
+      if self.state == .idle {
+        // Not started yet; start() sees this and settles without uploading.
+        self.state = .cancelled
+        return
+      }
       guard self.state == .uploading || self.state == .paused else { return }
       self.finish(.cancelled, result: .success(UploadResult(uploadId: self.uploadId, success: false, etags: [])))
     }
@@ -207,7 +259,7 @@ final class UploadSession: NSObject {
 
   private func startPendingParts() {
     guard state == .uploading else { return }
-    while activeTasks.count < maxParallel, let index = nextPendingPartIndex() {
+    while let index = nextPendingPartIndex(), canQueue(parts[index]) {
       startPart(at: index)
       guard state == .uploading else { return }
     }
@@ -220,7 +272,17 @@ final class UploadSession: NSObject {
     return parts.indices.first { !completedParts.contains($0) && activeTasks[$0] == nil }
   }
 
-  private func startPart(at index: Int) {
+  /// Always allows `maxParallel` parts; beyond that, stops once the queued part files reach
+  /// `queuedBytesLimit` (single-URL uploads read the source file directly and copy nothing).
+  private func canQueue(_ part: UploadPart) -> Bool {
+    if activeTasks.count < maxParallel || parts.count == 1 { return true }
+    let queuedBytes = activeTasks.keys.reduce(Int64(0)) { $0 + parts[$1].size }
+    return queuedBytes + part.size <= UploadSession.queuedBytesLimit
+  }
+
+  /// Creates the part's task now. `delay` > 0 asks the daemon not to start it before then,
+  /// which works while the app is suspended, unlike a timer in this process.
+  private func startPart(at index: Int, delay: TimeInterval = 0) {
     let part = parts[index]
     do {
       let bodyURL = try bodyFileURL(for: part)
@@ -229,6 +291,9 @@ final class UploadSession: NSObject {
       request.setValue(contentType, forHTTPHeaderField: "Content-Type")
 
       let task = urlSession.uploadTask(with: request, fromFile: bodyURL)
+      if delay > 0 {
+        task.earliestBeginDate = Date().addingTimeInterval(delay)
+      }
       activeTasks[index] = task
       partIndexByTaskId[task.taskIdentifier] = index
       inFlightBytes[index] = 0
@@ -248,7 +313,7 @@ final class UploadSession: NSObject {
     if retryable && attempt < UploadSession.maxAttemptsPerPart {
       let delay = pow(2.0, Double(attempt - 1)) // 1s, 2s
       print("⚠️ Part \(parts[index].partNumber) attempt \(attempt) failed (\(error.localizedDescription)); retrying in \(delay)s")
-      scheduleRetry(after: delay)
+      retryPart(at: index, after: delay)
       return
     }
 
@@ -272,7 +337,7 @@ final class UploadSession: NSObject {
 
     let delay = min(30.0, pow(2.0, Double(min(retries, 5)))) // 2, 4, 8, 16, 30, 30…
     print("📡 Part \(parts[index].partNumber) interrupted by network loss (\(error.localizedDescription)); re-queueing in \(delay)s")
-    scheduleRetry(after: delay)
+    retryPart(at: index, after: delay)
   }
 
   /// `NSPOSIXErrorDomain Code=1 "Operation not permitted"` delivered together with a 2xx
@@ -294,18 +359,12 @@ final class UploadSession: NSObject {
     return nsError.domain == NSURLErrorDomain && UploadSession.connectivityErrorCodes.contains(nsError.code)
   }
 
-  /// Runs `startPendingParts` after `delay`, holding the background assertion until the timer
-  /// has fired. A bare `asyncAfter` would never fire once iOS suspends the app, leaving the
-  /// upload stuck with no task at the daemon to wake us.
-  private func scheduleRetry(after delay: TimeInterval) {
-    pendingRetries += 1
-    backgroundActivity.begin()
-    queue.asyncAfter(deadline: .now() + delay) { [weak self] in
-      guard let self = self else { return }
-      self.pendingRetries -= 1
-      self.startPendingParts()
-      self.releaseBackgroundActivityIfIdle()
-    }
+  /// Hands the retry to the daemon right away with `earliestBeginDate`. A timer in this
+  /// process would never fire once iOS suspends the app, and with no task of ours at the
+  /// daemon nothing would wake us again.
+  private func retryPart(at index: Int, after delay: TimeInterval) {
+    guard state == .uploading else { return } // paused: resume() re-queues it
+    startPart(at: index, delay: delay)
   }
 
   /// Once every pending part is at the daemon and no retry timer is outstanding, the app has

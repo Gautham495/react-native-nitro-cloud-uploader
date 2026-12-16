@@ -37,4 +37,8 @@ extension NitroCloudUploader: UploadSessionDelegate {
       errorMessage: error.localizedDescription
     ))
   }
+
+  func uploadSessionDidInvalidate(_ session: UploadSession) {
+    releaseReservation(for: session)
+  }
 }

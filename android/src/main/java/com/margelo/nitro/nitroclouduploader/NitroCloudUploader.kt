@@ -134,7 +134,12 @@ class NitroCloudUploader(
         // Lazy so the upload cannot finish (and remove itself) before it is registered.
         val deferred = scope.async(start = CoroutineStart.LAZY) { runUpload(upload, parallel, mediaType) }
         upload.job = deferred
-        activeUploads[uploadId] = upload
+        // Check and insert in one step. The containsKey() above is only a fast path; two
+        // calls with the same id racing past it are settled here, and the loser never starts.
+        if (activeUploads.putIfAbsent(uploadId, upload) != null) {
+            deferred.cancel()
+            return Promise.rejected(IllegalStateException("Upload already in progress: $uploadId"))
+        }
         acquireWakeLock()
         deferred.start()
 
@@ -427,12 +432,13 @@ class NitroCloudUploader(
             upload.foregroundServiceStarted = true
         } catch (e: Exception) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
-                // startUpload() was called while the app was already in the background and no
-                // exemption applied (no visible activity, no other FGS of ours running). Android
-                // 12+ refuses the FGS; the upload still runs on the wake lock, but the process
-                // is now a plain background one. Start uploads from the foreground, or from
-                // inside an already-running foreground service (e.g. the recorder's).
-                println("⚠️ Foreground service refused: app is in the background (Android 12+ restriction). Upload continues without it.")
+                // startUpload() was called while the app was in the background and none of
+                // Android's exemptions applied. Note that another foreground service of the same
+                // app (e.g. a recorder's microphone service) is NOT on Android's exemption list.
+                // Android 12+ refuses the FGS; the upload continues on the wake lock, but as
+                // plain background work it can stall once the device enters Doze. Start
+                // uploads while the app is visible.
+                println("⚠️ Foreground service refused: app is in the background (Android 12+ restriction). Upload continues without it and may stall in Doze.")
             } else {
                 println("⚠️ Failed to start foreground service: ${e.message}")
             }

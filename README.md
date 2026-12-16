@@ -61,6 +61,24 @@ npm install react-native-nitro-cloud-uploader react-native-nitro-modules
 >   - Pause/Resume/Cancel controls
 >   - Requires Android 7.0+ (API 24+)
 > - Tested only for React Native 0.85.3 and above. PRs welcome for lower RN versions to make it work and stable for lower versions.
+> - Supported OS versions: iOS 15.1+ (iOS 26 and 27 included) and Android 7.0 (API 24) through Android 16 (API 36).
+
+### Upgrading to 3.0.0
+
+```bash
+npm install react-native-nitro-cloud-uploader@^3.0.0
+cd ios && pod install
+```
+
+**No JavaScript API changes from the latest 2.x** (`startUpload(uploadId, filePath, uploadUrls, maxParallel?, showNotification?, contentType?)` and every event are the same). On Expo, run `npx expo prebuild --clean` after upgrading.
+
+What changed:
+
+- **Concurrent uploads on iOS.** 2.x ran one upload at a time on iOS; any second `startUpload` was rejected with `uploadAlreadyInProgress`. Now any number run at once, one per `uploadId` (see [Concurrent uploads](#concurrent-uploads)).
+- **iOS: multipart uploads keep moving in the background.** Parts are handed to the system up front instead of from callbacks while the app is backgrounded, and retries are held by the system (`earliestBeginDate`) instead of a timer in the app.
+- **iOS: pause is a real pause.** Unfinished parts are cancelled and re-queued on resume (each part restarts from its first byte).
+- **iOS: an upload id is reusable only after its old background session is torn down**, and is refused while iOS is still delivering a previous run's transfers for it.
+- **Android: no crash at the Android 15 `dataSync` time limit** (`onTimeout`), and starting/stopping the service goes through `ServiceCompat`.
 
 ---
 
@@ -111,12 +129,13 @@ const SINGLE_UPLOAD_URL = `${BASE_URL}/single-upload`;
 | Backblaze B2                      | Tested                                               |
 | S3-compatible storage             | Standard API                                         |
 | Background uploads                | URLSession.background / ForegroundService            |
-| Pause/Resume                      | Task suspension                                      |
+| Pause/Resume                      | Unfinished parts cancelled and re-queued             |
 | Cancel                            | Job cancellation                                     |
 | Network monitoring                | Events; Android auto-waits, iOS defers to URLSession |
 | Progress tracking                 | Real-time events (byte-level)                        |
 | Progress notifications            | Android foreground-service notification              |
 | Parallel chunk uploads            | Configurable (default: 3)                            |
+| Concurrent uploads                | Any number, one per `uploadId`                       |
 | ETag collection                   | Automatic                                            |
 
 ---
@@ -132,7 +151,27 @@ const SINGLE_UPLOAD_URL = `${BASE_URL}/single-upload`;
 
 Chunks: exactly one per URL. One URL uploads the whole file in one PUT. Several URLs use `partSize = max(ceil(fileSize / urls), 5 MiB)` — S3-compatible services reject non-final parts below 5 MiB — so the file must be larger than `(urls − 1) × 5 MiB`, otherwise `startUpload` rejects with a clear message.
 
-Retries: 3 attempts per chunk with 1 s / 2 s backoff for network errors, 408/429/5xx. Other 4xx (e.g. `403 SignatureDoesNotMatch`) fail immediately. `chunk-failed` is emitted only when a chunk is given up on. Content-Type defaults to `application/octet-stream`; if your presigned URL is signed with a Content-Type, pass that value as the `contentType` argument of `startUpload`.
+Retries: 3 attempts per chunk with 1 s / 2 s backoff for network errors, 408/429/5xx. Other 4xx (e.g. `403 SignatureDoesNotMatch`) fail immediately. `chunk-failed` is emitted only when a chunk is given up on.
+
+### Content-Type
+
+Every PUT sends `contentType`, which defaults to `application/octet-stream`. Most presigners sign the Content-Type into the URL: AWS SDK v3 does whenever you set `ContentType` on the `PutObjectCommand`, and `aws4fetch` does when you pass it in `headers`. If yours does, pass the **exact** value it signed — `image/jpeg`, not `jpg`; `audio/aac`, not `aac`. A mismatch is answered with `403 SignatureDoesNotMatch` on every upload, and if your code catches upload errors and carries on, nothing reaches the screen. The safest pattern is to derive the type once from the file extension, with the same function on the server and the client.
+
+### Concurrent uploads
+
+Any number of uploads can run at the same time, each under its own `uploadId`. On iOS each one gets its own background `URLSession`; on Android each one is its own job under the shared foreground service and wake lock.
+
+The one thing refused is starting an `uploadId` that is still running: `startUpload` rejects with `uploadAlreadyInProgress(<id>)` on iOS and `Upload already in progress: <id>` on Android, and the running upload is left alone. On iOS this is not a choice — two background sessions with one identifier is undefined behaviour. Give every upload its own id, or `await` the previous one (or `cancelUpload` it) before reusing an id.
+
+On iOS an id is only free again once the old background session has been torn down, which happens a moment after the upload's promise settles or `cancelUpload` returns. Retrying with the same id immediately after a failure or cancel can still be rejected; a fresh id per attempt (`${recordingId}-${attempt}`) avoids the question entirely.
+
+Apple's engineers put the comfortable number of background sessions at "less than 10". Keep concurrent uploads in single digits.
+
+> [!NOTE]
+>
+> Before 3.0.0, iOS ran one upload at a time: any second `startUpload`, whatever its id, was rejected with `uploadAlreadyInProgress` naming the upload already running. Upgrade to 3.0.0 or later if you start uploads from more than one place.
+
+This library is built for large files that must survive your app being suspended. For small, latency-sensitive requests made while your app is running anyway — live HLS segments while recording, a manifest rewritten every few seconds, thumbnails — a plain in-process request (`fetch`, `react-native-blob-util`) is the better tool: iOS schedules background-session transfers at its own discretion, and a few-KB file gains nothing from surviving suspension.
 
 ---
 
@@ -151,6 +190,7 @@ const createResponse = await fetch(CREATE_UPLOAD_URL, {
   }),
 });
 
+// Listeners receive events for every upload; filter by e.uploadId when more than one runs.
 CloudUploader.addListener('upload-progress', (e) => {
   console.log(
     `${(e.progress! * 100).toFixed(1)}% — ${e.bytesUploaded}/${
@@ -182,6 +222,8 @@ await CloudUploader.startUpload(
   'audio/aac'
 );
 ```
+
+`removeListener(eventType)` removes **every** listener for that event type, including ones other parts of your app added for other uploads. Register one listener per event type at app start and route events by `uploadId`, rather than adding and removing a listener around each upload.
 
 ---
 
@@ -275,16 +317,59 @@ Without the hook, iOS logs `Background URLSession completion handler not called`
 Notes:
 
 - No `UIBackgroundModes` entry is needed for the upload itself.
+- **Start uploads while the app is in the foreground.** A task created while the app is in the background is treated as discretionary and waits behind a delay that doubles each time the app is woken. The library therefore hands every part to the system up front (up to 1 GiB of part files at once; the rest follow as parts finish), and `maxParallel` limits how many run at the same time. While a multipart upload runs, its queued parts take up to that much space in the app's temporary directory.
+- **Retries are held by the system, not by a timer in your app.** A failed part is re-created at once with a start delay (`earliestBeginDate`), so it still goes out if iOS suspends the app in between.
+- **Pause cancels the parts that are in flight and resume queues them again.** Apple's engineers advise against `suspend()` as a user-level pause, because a suspended background task can keep transferring. A part restarts from its first byte; a single-URL upload restarts the whole file.
 - A background session is scheduled by the system. It is the right tool for large files that must survive suspension, not for small latency-critical requests; send those with a normal request while your app is running.
 - On network loss the library emits `network-lost` / `network-restored` and leaves the tasks alone; the background session waits for connectivity itself. Connectivity errors do not consume retry attempts.
 - Files are read by a system process, possibly while the device is locked. The library lowers `NSFileProtectionComplete` / `CompleteUnlessOpen` on the file it uploads to `CompleteUntilFirstUserAuthentication` so it stays readable.
-- If the app is terminated mid-upload, the system finishes the in-flight parts but the JS promise is gone. On next launch, check your backend (list uploaded parts or `HEAD` the object) before assuming the upload failed.
+- If the app is terminated mid-upload, the system finishes the in-flight parts but the JS promise is gone. On next launch, check your backend (list uploaded parts or `HEAD` the object) before assuming the upload failed. If the **user** force-quits the app from the app switcher, iOS cancels the session's transfers instead.
 
 ### Android Requirements
 
-**Minimum SDK**: API 24 (Android 7.0)
+**Minimum SDK**: API 24 (Android 7.0). Tested through API 36 (Android 16).
 
-**Required Permissions** (automatically added):
+**Declared by the library and merged automatically.** This is the library's own `android/src/main/AndroidManifest.xml`; you do not copy it into your app:
+
+```xml
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Required for network uploads -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Required for network monitoring (network-lost / network-restored events) -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <!-- Required for upload progress notifications (Android 13+) -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- Required for background uploads -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+
+    <!-- Keep CPU awake during uploads -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <application>
+        <!-- ContentProvider for automatic context initialization -->
+        <provider
+            android:name="com.margelo.nitro.nitroclouduploader.ContextProvider"
+            android:authorities="${applicationId}.nitroclouduploader.contextprovider"
+            android:exported="false"
+            android:initOrder="100" />
+
+        <!-- Foreground service for background uploads -->
+        <service
+            android:name="com.margelo.nitro.nitroclouduploader.UploadForegroundService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+    </application>
+
+</manifest>
+```
+
+**What the permissions are for:**
 
 - `INTERNET` - Network uploads
 - `ACCESS_NETWORK_STATE` - Network monitoring
@@ -317,6 +402,13 @@ if (Platform.OS === 'android' && Platform.Version >= 33) {
 ```
 
 > **Note**: The library will gracefully skip notifications if permission is denied. Uploads will continue to work normally.
+
+**Foreground service limits:**
+
+- The progress notification comes from a `dataSync` foreground service. Android 12+ refuses to start one while the app is in the background, and a running foreground service of your own (a recorder's microphone service, say) is **not** an exemption. The upload then continues without the notification, on a wake lock, and can stall once the device enters Doze. Start uploads while the app is visible.
+- On Android 15+, `dataSync` services get 6 hours per 24 hours, shared across the app. When that runs out the library leaves the foreground cleanly (instead of the crash Android imposes on services that don't) and the upload continues as background work. The app coming back to the foreground resets the budget.
+- Because the library declares `FOREGROUND_SERVICE_DATA_SYNC`, Google Play asks your app for a foreground-service declaration. If you always pass `showNotification: false`, you can remove the permission and the service with `tools:node="remove"` in your app manifest.
+- Google Play counts manual wake locks held for more than 2 hours a day against its battery metric. Uploads that long are rare, but worth knowing about.
 
 ---
 

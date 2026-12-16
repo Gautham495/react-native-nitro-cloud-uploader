@@ -25,6 +25,19 @@ extension UploadSession: URLSessionTaskDelegate {
   /// The system has delivered every queued event for a background session after waking the
   /// app. Settles the completion handler the AppDelegate handed us (if any), otherwise a no-op.
   func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
-    NitroCloudUploaderBackgroundEvents.didFinishEvents(for: sessionIdentifier)
+    // The completion callbacks for this wake-up were queued onto `queue` before this
+    // message arrived. Hand the completion handler back only after they have run, so the
+    // follow-up tasks they create reach the daemon before iOS may suspend the app again.
+    queue.async {
+      NitroCloudUploaderBackgroundEvents.didFinishEvents(for: self.sessionIdentifier)
+    }
+  }
+
+  /// The session is fully torn down (after `invalidateAndCancel`). Only now may a new
+  /// background session reuse this identifier; until then the id stays reserved.
+  func urlSession(_ session: URLSession, didBecomeInvalidWithError error: Error?) {
+    queue.async {
+      self.delegate?.uploadSessionDidInvalidate(self)
+    }
   }
 }
